@@ -19,12 +19,26 @@ try {
   console.warn('[TMDB Cache] Could not load cache:', e.message);
 }
 
-function saveCache() {
+let cacheDirty = false;
+function saveCache(force = false) {
+  if (!force && !cacheDirty) return;
   try {
     fs.writeFileSync(CACHE_FILE, JSON.stringify(IMDB_TO_TMDB_CACHE, null, 2), 'utf-8');
+    cacheDirty = false;
   } catch (e) {
     console.warn('[TMDB Cache] Could not save cache:', e.message);
   }
+}
+
+const IN_FLIGHT_TMDB = new Map();
+
+async function fetchJsonWithTimeout(url, timeoutMs = 5000) {
+  const res = await fetch(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0' },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) return null;
+  return await res.json();
 }
 
 async function resolveTmdbId(playid, title, contentType, year, fallbackId) {
@@ -35,53 +49,63 @@ async function resolveTmdbId(playid, title, contentType, year, fallbackId) {
     return IMDB_TO_TMDB_CACHE[playid];
   }
 
-  // 1. Try TMDB find by IMDb external ID (e.g. tt36893729)
-  if (/^tt\d+/i.test(playid)) {
-    try {
-      const url = `https://api.themoviedb.org/3/find/${playid}?api_key=${TMDB_API_KEY}&external_source=imdb_id`;
-      const res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
-      if (res.ok) {
-        const data = await res.json();
-        const results = [...(data.movie_results || []), ...(data.tv_results || [])];
-        if (results.length > 0 && results[0].id) {
-          const tmdbId = results[0].id;
-          IMDB_TO_TMDB_CACHE[playid] = tmdbId;
-          saveCache();
-          return tmdbId;
-        }
-      }
-    } catch (err) {
-      console.warn(`[TMDB Find] Error for ${playid}: ${err.message}`);
-    }
+  // Deduplicate concurrent lookups for the same playid
+  if (IN_FLIGHT_TMDB.has(playid)) {
+    return await IN_FLIGHT_TMDB.get(playid);
   }
 
-  // 2. Fallback: Search TMDB by clean title
-  if (title) {
-    try {
-      const cleanTitle = title.replace(/\(.*?\)/g, '').trim();
-      const mediaType = contentType === 'TV Show' ? 'tv' : 'movie';
-      const yearParam = year ? (mediaType === 'tv' ? `&first_air_date_year=${year}` : `&primary_release_year=${year}`) : '';
-      const url = `https://api.themoviedb.org/3/search/${mediaType}?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(cleanTitle)}${yearParam}`;
-      const res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.results && data.results.length > 0 && data.results[0].id) {
+  const lookupPromise = (async () => {
+    // 1. Try TMDB find by IMDb external ID (e.g. tt36893729)
+    if (/^tt\d+/i.test(playid)) {
+      try {
+        const url = `https://api.themoviedb.org/3/find/${playid}?api_key=${TMDB_API_KEY}&external_source=imdb_id`;
+        const data = await fetchJsonWithTimeout(url, 5000);
+        if (data) {
+          const results = [...(data.movie_results || []), ...(data.tv_results || [])];
+          if (results.length > 0 && results[0].id) {
+            const tmdbId = results[0].id;
+            IMDB_TO_TMDB_CACHE[playid] = tmdbId;
+            cacheDirty = true;
+            return tmdbId;
+          }
+        }
+      } catch (err) {
+        console.warn(`[TMDB Find] Error for ${playid}: ${err.message}`);
+      }
+    }
+
+    // 2. Fallback: Search TMDB by clean title
+    if (title) {
+      try {
+        const cleanTitle = title.replace(/\(.*?\)/g, '').trim();
+        const mediaType = contentType === 'TV Show' ? 'tv' : 'movie';
+        const yearParam = year ? (mediaType === 'tv' ? `&first_air_date_year=${year}` : `&primary_release_year=${year}`) : '';
+        const url = `https://api.themoviedb.org/3/search/${mediaType}?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(cleanTitle)}${yearParam}`;
+        const data = await fetchJsonWithTimeout(url, 5000);
+        if (data && data.results && data.results.length > 0 && data.results[0].id) {
           const tmdbId = data.results[0].id;
           IMDB_TO_TMDB_CACHE[playid] = tmdbId;
-          saveCache();
+          cacheDirty = true;
           return tmdbId;
         }
+      } catch (err) {
+        console.warn(`[TMDB Search] Error for ${title}: ${err.message}`);
       }
-    } catch (err) {
-      console.warn(`[TMDB Search] Error for ${title}: ${err.message}`);
     }
-  }
 
-  // 3. Fallback to original numeric id
-  return fallbackId;
+    // 3. Fallback to original numeric id
+    return fallbackId;
+  })();
+
+  IN_FLIGHT_TMDB.set(playid, lookupPromise);
+  try {
+    return await lookupPromise;
+  } finally {
+    IN_FLIGHT_TMDB.delete(playid);
+  }
 }
 
-async function convertCardsBatch(cards, concurrency = 6) {
+async function convertCardsBatch(cards, concurrency = 10) {
   if (!cards || !cards.length) return;
   const pending = cards.filter(c => c.playid && !IMDB_TO_TMDB_CACHE[c.playid]);
   if (pending.length > 0) {
@@ -121,8 +145,21 @@ const SCRAPER_HEADERS = {
     'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
   'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
   'Accept-Language': 'en-US,en;q=0.9',
-  'Accept-Encoding': 'identity',
+  'Referer': 'https://play4u.org/',
 };
+
+function decodeHtmlEntities(str) {
+  if (!str) return '';
+  return str
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(Number(dec)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&nbsp;/g, ' ');
+}
 
 // Fallback local paths if offline or remote is unreachable
 const LOCAL_FALLBACK_PATHS = [
@@ -141,13 +178,13 @@ function parseCardsFromHTML(htmlContent, sourceUrl = 'https://play4u.org') {
 
     const getAttr = (tag, attr) => {
       const m = tag.match(new RegExp(attr + '="([^"]*)"', 'i'));
-      return m ? m[1].trim() : '';
+      return m ? decodeHtmlEntities(m[1].trim()) : '';
     };
 
     let title = getAttr(cardTag, 'data-title');
     if (!title) {
       const nameMatch = cardInner.match(/<[^>]*class="[^"]*poster-name[^"]*"[^>]*>([\s\S]*?)<\/[^>]+>/i);
-      title = nameMatch ? nameMatch[1].replace(/<[^>]+>/g, '').trim() : '';
+      title = nameMatch ? decodeHtmlEntities(nameMatch[1].replace(/<[^>]+>/g, '').trim()) : '';
     }
     if (!title) continue;
 
@@ -169,7 +206,7 @@ function parseCardsFromHTML(htmlContent, sourceUrl = 'https://play4u.org') {
     if (image.startsWith('//')) image = 'https:' + image;
 
     const ageMatch = cardInner.match(/<[^>]*class="[^"]*badge-age[^"]*"[^>]*>([\s\S]*?)<\/[^>]+>/i);
-    const rating = ageMatch ? ageMatch[1].replace(/<[^>]+>/g, '').trim() : 'U/A 13+';
+    const rating = ageMatch ? decodeHtmlEntities(ageMatch[1].replace(/<[^>]+>/g, '').trim()) : 'U/A 13+';
 
     let contentType = 'Movie';
     if (href.includes('/series/') || sourceUrl.includes('type=series')) {
@@ -206,11 +243,40 @@ function parseCardsFromHTML(htmlContent, sourceUrl = 'https://play4u.org') {
   return cards;
 }
 
-async function fetchSourceHTML(source) {
+const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+async function fetchSourceHTML(source, retries = 2) {
   if (source.startsWith('http://') || source.startsWith('https://')) {
-    const res = await fetch(source, { headers: SCRAPER_HEADERS });
-    if (!res.ok) throw new Error(`HTTP error ${res.status}`);
-    return await res.text();
+    let lastErr;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        const res = await fetch(source, {
+          headers: SCRAPER_HEADERS,
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!res.ok) {
+          const err = new Error(`HTTP error ${res.status}`);
+          if (attempt < retries && (res.status >= 500 || res.status === 429)) {
+            lastErr = err;
+            const retryAfterSec = parseInt(res.headers.get('retry-after') || '', 10);
+            const waitMs = res.status === 429
+              ? Math.min((Number.isFinite(retryAfterSec) ? retryAfterSec * 1000 : 1200 * (attempt + 1)), 5000)
+              : 400 * (attempt + 1);
+            await delay(waitMs);
+            continue;
+          }
+          throw err;
+        }
+        return await res.text();
+      } catch (err) {
+        lastErr = err;
+        if (attempt < retries) {
+          await delay(500 * (attempt + 1));
+          continue;
+        }
+      }
+    }
+    throw lastErr;
   } else if (fs.existsSync(source)) {
     return fs.readFileSync(source, 'utf-8');
   }
@@ -252,36 +318,164 @@ async function scrapeUrlWithPagination(baseUrl, maxPages = 2) {
 }
 
 let ALL_SCRAPED_ITEMS = [];
+let activeScrapePromise = null;
+let initialReadyPromise = null;
+let resolveInitialReady = null;
+let retryTimer = null;
+let retryAttempt = 0;
 
-async function scrapeAllRows() {
+/* ---------- Persistent Play4U Disk Cache & Pre-Serialized Responses ---------- */
+const DATA_CACHE_FILE = path.join(__dirname, 'play4u_cache.json');
+const REFRESH_COOLDOWN_MS = Number(process.env.REFRESH_COOLDOWN_MS || 10000);
+let lastScrapeAt = 0;
+let CACHED_SECTIONS_JSON = '';
+let CACHED_SCRAPED_JSON = '';
+const CACHED_ROW_JSON = new Map();
+
+function rebuildResponseCache() {
+  CACHED_SECTIONS_JSON = JSON.stringify(API_ROWS);
+  const scraped = ALL_SCRAPED_ITEMS.length ? ALL_SCRAPED_ITEMS : API_ROWS.flatMap(r => r.items);
+  CACHED_SCRAPED_JSON = JSON.stringify(scraped);
+  for (const row of API_ROWS) {
+    CACHED_ROW_JSON.set(row.id, JSON.stringify(row));
+  }
+}
+
+let saveDataCacheQueue = Promise.resolve();
+function saveDataCache() {
+  saveDataCacheQueue = saveDataCacheQueue.then(async () => {
+    try {
+      const rows = {};
+      for (const row of API_ROWS) {
+        rows[row.id] = row.items;
+      }
+      const payload = JSON.stringify({
+        updatedAt: lastScrapeAt || Date.now(),
+        items: ALL_SCRAPED_ITEMS,
+        rows,
+      });
+      const tmpFile = `${DATA_CACHE_FILE}.tmp`;
+      await fs.promises.writeFile(tmpFile, payload, 'utf-8');
+      await fs.promises.rename(tmpFile, DATA_CACHE_FILE);
+    } catch (e) {
+      console.warn('[Play4U Cache] Could not save data cache:', e.message);
+    }
+  });
+  return saveDataCacheQueue;
+}
+
+function applyCachedTmdbIds(cards) {
+  for (const card of cards) {
+    if (card.playid && IMDB_TO_TMDB_CACHE[card.playid]) {
+      card.id = IMDB_TO_TMDB_CACHE[card.playid];
+    }
+  }
+}
+
+function commitScrapedData(nextItems, nextRowResults) {
+  ALL_SCRAPED_ITEMS = nextItems;
+  for (const row of API_ROWS) {
+    if (nextRowResults[row.id] && nextRowResults[row.id].length > 0) {
+      row.items = nextRowResults[row.id];
+    } else if (nextItems.length > 0 && row.items.length === 0) {
+      if (row.id === 'animation-family') {
+        const anim = nextItems.filter(i => i.genres.some(g => /animation|family|comedy/i.test(g)));
+        if (anim.length > 0) row.items = anim;
+      } else if (row.id === 'scifi-fantasy') {
+        const tv = nextItems.filter(i => i.contentType === 'TV Show');
+        if (tv.length > 0) row.items = tv;
+      } else if (row.id === 'recommended-movies') {
+        const movies = nextItems.filter(i => i.contentType === 'Movie');
+        if (movies.length > 0) row.items = movies;
+      } else {
+        row.items = nextItems;
+      }
+    }
+  }
+  lastScrapeAt = Date.now();
+  rebuildResponseCache();
+  if (resolveInitialReady) {
+    resolveInitialReady();
+    resolveInitialReady = null;
+    initialReadyPromise = null;
+  }
+}
+
+function loadDataCache() {
+  try {
+    if (!fs.existsSync(DATA_CACHE_FILE)) return false;
+    const raw = JSON.parse(fs.readFileSync(DATA_CACHE_FILE, 'utf-8'));
+    if (!raw || !Array.isArray(raw.items) || raw.items.length === 0) return false;
+    applyCachedTmdbIds(raw.items);
+    const cachedRows = raw.rows && typeof raw.rows === 'object' ? raw.rows : {};
+    for (const rowId of Object.keys(cachedRows)) {
+      if (Array.isArray(cachedRows[rowId])) {
+        applyCachedTmdbIds(cachedRows[rowId]);
+      }
+    }
+    commitScrapedData(raw.items, cachedRows);
+    if (raw.updatedAt) lastScrapeAt = Number(raw.updatedAt) || Date.now();
+    console.log(`[Play4U Cache] Loaded ${ALL_SCRAPED_ITEMS.length} cached items from disk.`);
+    return true;
+  } catch (e) {
+    console.warn('[Play4U Cache] Could not load data cache:', e.message);
+    return false;
+  }
+}
+
+function triggerBackgroundRefresh() {
+  if (activeScrapePromise) return;
+  if (hasScrapedData() && (Date.now() - lastScrapeAt) < REFRESH_COOLDOWN_MS) return;
+  scrapeAllRows().catch(err => {
+    console.warn('[Play4U Scraper] Background refresh failed:', err.message);
+  });
+}
+
+async function runScrapeAllRows() {
   console.log('[Play4U Scraper] Scraping row pages with pagination from play4u.org...');
-  const rowResults = {};
+  const nextRowResults = {};
   const globalSeenIds = new Set();
-  ALL_SCRAPED_ITEMS = [];
+  const nextItems = [];
 
-  // Scrape each row's designated URL with page 1 + page 2 pagination in parallel
+  // Deduplicate identical source URLs and scrape with bounded concurrency to avoid 429 rate-limits
   const rowEntries = Object.entries(ROW_SOURCES);
-  await Promise.all(
-    rowEntries.map(async ([rowId, baseUrl]) => {
+  const uniqueUrls = [...new Set(rowEntries.map(([, url]) => url))];
+  const urlResults = new Map();
+
+  let urlIdx = 0;
+  async function scrapeWorker() {
+    while (urlIdx < uniqueUrls.length) {
+      const baseUrl = uniqueUrls[urlIdx++];
+      if (!baseUrl) break;
       try {
         const items = await scrapeUrlWithPagination(baseUrl, 2);
-        rowResults[rowId] = items;
-        for (const item of items) {
-          const uniqueKey = item.playid || item.id;
-          if (!globalSeenIds.has(uniqueKey)) {
-            globalSeenIds.add(uniqueKey);
-            ALL_SCRAPED_ITEMS.push(item);
-          }
-        }
-        console.log(`[Play4U Scraper] Row '${rowId}' fetched ${items.length} cards from ${baseUrl} (+page=2)`);
+        urlResults.set(baseUrl, items);
       } catch (err) {
-        console.warn(`[Play4U Scraper] Error scraping row '${rowId}': ${err.message}`);
+        console.warn(`[Play4U Scraper] Error scraping URL '${baseUrl}': ${err.message}`);
+        urlResults.set(baseUrl, []);
       }
-    })
-  );
+    }
+  }
+
+  const workerCount = Math.min(3, uniqueUrls.length);
+  await Promise.all(Array.from({ length: workerCount }, () => scrapeWorker()));
+
+  for (const [rowId, baseUrl] of rowEntries) {
+    const sourceItems = urlResults.get(baseUrl) || [];
+    const items = sourceItems.map(item => ({ ...item, genres: [...item.genres] }));
+    nextRowResults[rowId] = items;
+    for (const item of items) {
+      const uniqueKey = item.playid || item.id;
+      if (!globalSeenIds.has(uniqueKey)) {
+        globalSeenIds.add(uniqueKey);
+        nextItems.push(item);
+      }
+    }
+    console.log(`[Play4U Scraper] Row '${rowId}' fetched ${items.length} cards from ${baseUrl} (+page=2)`);
+  }
 
   // If remote fetch returned 0 items overall, try local fallback
-  if (ALL_SCRAPED_ITEMS.length === 0) {
+  if (nextItems.length === 0) {
     for (const localPath of LOCAL_FALLBACK_PATHS) {
       if (fs.existsSync(localPath)) {
         try {
@@ -292,10 +486,10 @@ async function scrapeAllRows() {
             const uniqueKey = card.playid || card.id;
             if (!globalSeenIds.has(uniqueKey)) {
               globalSeenIds.add(uniqueKey);
-              ALL_SCRAPED_ITEMS.push(card);
+              nextItems.push(card);
             }
           }
-          if (ALL_SCRAPED_ITEMS.length > 0) break;
+          if (nextItems.length > 0) break;
         } catch (e) {
           console.warn(`[Play4U Scraper] Failed to read fallback ${localPath}: ${e.message}`);
         }
@@ -303,28 +497,70 @@ async function scrapeAllRows() {
     }
   }
 
-  // Convert all IMDb / Play4U IDs to real TMDB IDs before sending into HTML
-  console.log(`[Play4U Scraper] Resolving TMDB IDs for ${ALL_SCRAPED_ITEMS.length} items...`);
-  await convertCardsBatch(ALL_SCRAPED_ITEMS);
-  for (const rowId of Object.keys(rowResults)) {
-    await convertCardsBatch(rowResults[rowId]);
-  }
-
-  // Populate API_ROWS sending ALL cards without limits
-  for (const row of API_ROWS) {
-    if (rowResults[row.id] && rowResults[row.id].length > 0) {
-      // Send ALL scraped cards from backend (unlimited, no slicing)
-      row.items = rowResults[row.id];
-    } else if (ALL_SCRAPED_ITEMS.length > 0) {
-      // If row has no specific results, provide matched items or fallback from all scraped items
-      if (row.id === 'animation-family') {
-        const anim = ALL_SCRAPED_ITEMS.filter(i => i.genres.some(g => /animation|family|comedy/i.test(g)));
-        if (anim.length > 0) row.items = anim;
-      }
+  if (nextItems.length === 0) {
+    console.warn('[Play4U Scraper] Scraped 0 items from Play4U and local fallbacks.');
+    if (resolveInitialReady) {
+      resolveInitialReady();
+      resolveInitialReady = null;
+      initialReadyPromise = null;
     }
+    retryAttempt++;
+    const retryDelay = Math.min(10000 * retryAttempt, 60000);
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(() => scrapeAllRows(), retryDelay);
+    retryTimer.unref?.();
+    return;
   }
 
+  retryAttempt = 0;
+  clearTimeout(retryTimer);
+
+  // Resolve uncached TMDB IDs (wait up to 2.5s before serving API rows, finish any remainder in background)
+  console.log(`[Play4U Scraper] Resolving TMDB IDs for ${nextItems.length} items...`);
+  const tmdbPromise = convertCardsBatch(nextItems).then(() => {
+    for (const rowId of Object.keys(nextRowResults)) {
+      applyCachedTmdbIds(nextRowResults[rowId]);
+    }
+    applyCachedTmdbIds(ALL_SCRAPED_ITEMS);
+  });
+
+  await Promise.race([tmdbPromise, delay(2500)]);
+  for (const rowId of Object.keys(nextRowResults)) {
+    applyCachedTmdbIds(nextRowResults[rowId]);
+  }
+  commitScrapedData(nextItems, nextRowResults);
+  saveDataCache();
+  console.log(`[Play4U Scraper] Ready with ${nextItems.length} unique items across all rows.`);
+
+  // Ensure any remaining background TMDB lookups finish and persist updated IDs to cache
+  await tmdbPromise;
+  rebuildResponseCache();
+  await saveDataCache();
   console.log(`[Play4U Scraper] Finished loading all cards. Total unique items across all rows: ${ALL_SCRAPED_ITEMS.length}`);
+}
+
+function scrapeAllRows() {
+  if (activeScrapePromise) return activeScrapePromise;
+  if (!hasScrapedData() && !initialReadyPromise) {
+    initialReadyPromise = new Promise(resolve => {
+      resolveInitialReady = resolve;
+    });
+  }
+  activeScrapePromise = runScrapeAllRows().finally(() => {
+    activeScrapePromise = null;
+  });
+  return activeScrapePromise;
+}
+
+function hasScrapedData() {
+  return ALL_SCRAPED_ITEMS.length > 0 || API_ROWS.some(r => r.items && r.items.length > 0);
+}
+
+async function waitForInitialData(maxWaitMs = 4500) {
+  if (hasScrapedData()) return;
+  const pending = initialReadyPromise || activeScrapePromise;
+  if (!pending) return;
+  await Promise.race([pending, delay(maxWaitMs)]);
 }
 
 /* ---------- API data containers (data populated ONLY from Play4U scraping) ---------- */
@@ -347,54 +583,88 @@ const FILES = { '/': HTML, '/apple-tv-home.html': HTML, '/home.json': JSN, '/app
 const send = (res, code, type, body) => { res.writeHead(code, { 'Content-Type': type, 'Cache-Control': 'no-cache' }); res.end(body); };
 const sendJSON = (res, code, obj) => send(res, code, 'application/json; charset=utf-8', JSON.stringify(obj));
 
-http.createServer((req, res) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');           // lets the html be hosted elsewhere
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, HEAD');
-  res.setHeader('Access-Control-Allow-Headers', '*');
-  res.setHeader('Access-Control-Allow-Private-Network', 'true');
-  if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
-  const url = new URL(req.url, 'http://localhost').pathname.replace(/(.)\/+$/, '$1');
+// Load persisted Play4U cache immediately before accepting connections
+loadDataCache();
 
-  // Trigger manual refresh of scraper
-  if (url === '/api/scrape') {
-    scrapeAllRows().then(() => {
-      sendJSON(res, 200, { success: true, count: ALL_SCRAPED_ITEMS.length, timestamp: new Date() });
-    }).catch(err => {
-      sendJSON(res, 500, { success: false, error: err.message });
-    });
-    return;
-  }
+http.createServer(async (req, res) => {
+  try {
+    res.setHeader('Access-Control-Allow-Origin', '*');           // lets the html be hosted elsewhere
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, HEAD');
+    res.setHeader('Access-Control-Allow-Headers', '*');
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
+    if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
+    const url = new URL(req.url, 'http://localhost').pathname.replace(/(.)\/+$/, '$1');
 
-  // View all scraped items in server json format
-  if (url === '/api/scraped') {
-    return sendJSON(res, 200, ALL_SCRAPED_ITEMS.length ? ALL_SCRAPED_ITEMS : API_ROWS.flatMap(r => r.items));
-  }
-
-  if (url === '/api/sections') return sendJSON(res, 200, API_ROWS);
-  if (url === '/api/status') {
-    const isScraped = ALL_SCRAPED_ITEMS.length > 0 || API_ROWS.some(r => r.items && r.items.length > 0);
-    return sendJSON(res, 200, { status: isScraped ? 'ok' : 'scraping', ready: isScraped, count: ALL_SCRAPED_ITEMS.length, port: PORT });
-  }
-  if (url === '/api/client-status') {
-    return sendJSON(res, 200, { received: true, port: PORT, timestamp: Date.now() });
-  }
-  if (url.startsWith('/api/')) {
-    const row = API_ROWS.find(r => r.id === url.slice(5));
-    return row ? sendJSON(res, 200, row) : sendJSON(res, 404, { error: 'unknown row', rows: API_IDS });
-  }
-
-  const f = FILES[url];
-  if (!f) return send(res, 404, 'text/plain', 'Not found');
-  fs.readFile(path.join(__dirname, f[0]), (err, buf) => {    // read every request: edit the json, no restart needed
-    if (err) return send(res, 500, 'text/plain', 'Cannot read ' + f[0]);
-    if (f === JSN) {
-      try { const j = JSON.parse(buf); j.sections = (j.sections || []).filter(s => !API_IDS.includes(s.id)); return sendJSON(res, 200, j); } // API rows never come from the json
-      catch (e) { return send(res, 500, 'text/plain', 'Invalid JSON: ' + e.message); }
+    // Trigger manual refresh of scraper
+    if (url === '/api/scrape') {
+      await scrapeAllRows();
+      return sendJSON(res, 200, { success: true, count: ALL_SCRAPED_ITEMS.length, timestamp: new Date() });
     }
-    send(res, 200, f[1], buf);
-  });
+
+    // View all scraped items in server json format (instant cached response + background refresh)
+    if (url === '/api/scraped') {
+      if (hasScrapedData()) {
+        triggerBackgroundRefresh();
+        return send(res, 200, 'application/json; charset=utf-8', CACHED_SCRAPED_JSON || JSON.stringify(ALL_SCRAPED_ITEMS));
+      }
+      await waitForInitialData();
+      return sendJSON(res, 200, ALL_SCRAPED_ITEMS.length ? ALL_SCRAPED_ITEMS : API_ROWS.flatMap(r => r.items));
+    }
+
+    if (url === '/api/sections') {
+      if (hasScrapedData()) {
+        triggerBackgroundRefresh();
+        return send(res, 200, 'application/json; charset=utf-8', CACHED_SECTIONS_JSON || JSON.stringify(API_ROWS));
+      }
+      await waitForInitialData();
+      return sendJSON(res, 200, API_ROWS);
+    }
+    if (url === '/api/status') {
+      const isScraped = hasScrapedData();
+      return sendJSON(res, 200, {
+        status: isScraped ? 'ok' : 'scraping',
+        ready: isScraped,
+        refreshing: Boolean(activeScrapePromise),
+        count: ALL_SCRAPED_ITEMS.length,
+        lastUpdated: lastScrapeAt ? new Date(lastScrapeAt).toISOString() : null,
+        port: PORT,
+      });
+    }
+    if (url === '/api/client-status') {
+      return sendJSON(res, 200, { received: true, port: PORT, timestamp: Date.now() });
+    }
+    if (url.startsWith('/api/')) {
+      const rowId = url.slice(5);
+      if (hasScrapedData()) {
+        triggerBackgroundRefresh();
+        const cachedRow = CACHED_ROW_JSON.get(rowId);
+        if (cachedRow) return send(res, 200, 'application/json; charset=utf-8', cachedRow);
+      }
+      await waitForInitialData();
+      const row = API_ROWS.find(r => r.id === rowId);
+      return row ? sendJSON(res, 200, row) : sendJSON(res, 404, { error: 'unknown row', rows: API_IDS });
+    }
+
+    const f = FILES[url];
+    if (!f) return send(res, 404, 'text/plain', 'Not found');
+    if (f === HTML) triggerBackgroundRefresh();
+    fs.readFile(path.join(__dirname, f[0]), (err, buf) => {    // read every request: edit the json, no restart needed
+      if (err) return send(res, 500, 'text/plain', 'Cannot read ' + f[0]);
+      if (f === JSN) {
+        try { const j = JSON.parse(buf); j.sections = (j.sections || []).filter(s => !API_IDS.includes(s.id)); return sendJSON(res, 200, j); } // API rows never come from the json
+        catch (e) { return send(res, 500, 'text/plain', 'Invalid JSON: ' + e.message); }
+      }
+      send(res, 200, f[1], buf);
+    });
+  } catch (err) {
+    if (!res.headersSent) {
+      sendJSON(res, 500, { success: false, error: err.message });
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  }
 }).listen(PORT, () => {
   console.log('Kineflex running -> http://localhost:' + PORT + '  (json: /home.json, api: /api/sections)');
-  // Automatically scrape on server startup with pagination and unlimited cards
+  // Automatically refresh from Play4U in the background on startup
   scrapeAllRows();
 });
